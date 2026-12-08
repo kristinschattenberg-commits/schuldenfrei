@@ -87,6 +87,13 @@ body.sheet-open .fab{opacity:0;pointer-events:none}
 .seg{display:flex;background:#e9f0f2;border-radius:999px;padding:4px;gap:4px}
 .seg button{flex:1;border:0;background:none;padding:9px 8px;border-radius:999px;font-weight:700;color:var(--muted);cursor:pointer;font-size:13px}
 .seg button.on{background:var(--grad);color:#fff;box-shadow:0 4px 12px rgba(15,118,110,.25)}
+.seg button.on.minus{background:linear-gradient(135deg,#fb7185,#dc2626);box-shadow:0 4px 12px rgba(220,38,38,.25)}
+.saldo{display:flex;align-items:center;gap:6px;border:1.5px solid var(--line);border-radius:18px;background:#f7fafb;padding:0 16px}
+.saldo:focus-within{border-color:var(--accent2);background:#fff}
+.saldo span{font-size:20px;font-weight:800;color:var(--pos)}
+.saldo.minus span{color:var(--danger)}
+.saldo.minus input{color:var(--danger)}
+.saldo input{flex:1;min-width:0;border:0!important;background:transparent!important;padding:13px 0!important;font-size:20px!important;font-weight:700;outline:none;font-variant-numeric:tabular-nums}
 .daygrp{font-size:12px;font-weight:800;color:var(--muted);margin:14px 6px 4px;display:flex;justify-content:space-between}
 .daygrp.today{color:var(--accent)}
 .bal{font-variant-numeric:tabular-nums;font-weight:700}
@@ -212,7 +219,14 @@ const fm = v => eur.format(Math.abs(v) < 0.005 ? 0 : v);
 const fm0 = v => eur0.format(v);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
-const parseNum = v => { if (v == null || v === "") return NaN; let s = String(v).trim().replace(/\s|€/g,""); if (s.includes(",")) s = s.replace(/\./g,"").replace(",","."); return parseFloat(s); };
+// Deutsche Zahlen: "1.200" = 1200 (Tausenderpunkt), "1.200,50" = 1200.5, "12,5" = 12.5, "−300" = -300
+const parseNum = v => {
+  if (v == null || v === "") return NaN;
+  let s = String(v).trim().replace(/\s|€/g, "").replace(/^[−–]/, "-");
+  if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
+  else if (/^-?\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, "");
+  return parseFloat(s);
+};
 const sum = (a, f) => a.reduce((s, x) => s + (f ? f(x) : x), 0);
 const today = () => { const d = new Date(); d.setHours(0,0,0,0); return d; };
 const dim = (y, m) => new Date(y, m + 1, 0).getDate();
@@ -225,13 +239,14 @@ const dateLabel = d => d.toLocaleDateString("de-DE",{day:"numeric",month:"long",
 const monthsLabel = n => { const y = Math.floor(n/12), m = n % 12; return [y ? y + (y===1?" Jahr":" Jahre") : "", m ? m + (m===1?" Monat":" Monate") : ""].filter(Boolean).join(" ") || "0 Monate"; };
 
 /* ---------- Zustand & Speicher ---------- */
-const blank = () => ({version:1, updated:0, einnahmen:[], ausgaben:[], kredite:[], buchungen:[], sondertilgungen:[], erfolge:{}, extra:0, strategie:"lawine", startSaldo:null, lastKat:"Lebensmittel"});
+const blank = () => ({version:1, updated:0, einnahmen:[], ausgaben:[], kredite:[], buchungen:[], sondertilgungen:[], erfolge:{}, extra:0, strategie:"lawine", startSaldo:null, startSaldoMonat:null, dispoZins:null, dispoRahmen:null, lastKat:"Lebensmittel"});
 function migrate(o){
   const b = blank(); o = o && typeof o === "object" ? o : {};
   for (const k in b) if (o[k] === undefined) o[k] = b[k];
   ["einnahmen","ausgaben","kredite","buchungen","sondertilgungen"].forEach(k => { if (!Array.isArray(o[k])) o[k] = []; });
   if (!o.erfolge || typeof o.erfolge !== "object") o.erfolge = {};
   o.kredite.forEach(k => { if (!(+k.basis > 0)) k.basis = +k.restschuld || 0; });
+  if (o.startSaldo != null && !o.startSaldoMonat) { const t = new Date(); o.startSaldoMonat = t.getFullYear() + "-" + String(t.getMonth() + 1).padStart(2, "0"); }
   return o;
 }
 // Alle Daten liegen ausschließlich im Speicher dieses Browsers (localStorage) – kein Server, keine Cloud.
@@ -499,9 +514,10 @@ function vUebersicht(){
   const base = simuliere(0, S.strategie, false), plan = simuliere(+S.extra || 0, S.strategie, true);
   const warn = [];
   S.kredite.forEach(k => { const st = kreditStand(k); if (st > 0 && (+k.rate || 0) <= st * (+k.zins || 0) / 1200) warn.push(`Bei <b>${esc(k.name)}</b> deckt die Rate nicht die Zinsen – die Schuld wächst.`); });
-  let bal = +S.startSaldo || 0, minBal = Infinity, minDate = null;
-  Z.ev.forEach(e => { bal += e.betrag; if (bal < minBal) { minBal = bal; minDate = e.date; } });
-  if (S.startSaldo != null && minBal < 0) warn.push(`Dein Konto rutscht diesen Monat voraussichtlich ins Minus (tiefster Stand ${fm(minBal)} am ${minDate.getDate()}.). Prüfe die Reihenfolge der Abbuchungen im Tab <b>Zahlungen</b>.`);
+  const K = kontoverlauf(y, m), rahmen = +S.dispoRahmen || 0;
+  if (K && rahmen && K.min < -rahmen) warn.push(`🚨 Dein Dispo-Rahmen von ${fm(rahmen)} reicht diesen Monat voraussichtlich nicht (tiefster Stand ${fm(K.min)} am ${K.minTag}.). Dann können Abbuchungen platzen.`);
+  if (K && K.start < 0) warn.push(`🏦 ${dispoText(y, m, K)}`);
+  else if (K && K.min < 0) warn.push(`Dein Konto rutscht diesen Monat voraussichtlich ins Minus (tiefster Stand ${fm(K.min)} am ${K.minTag}.). Prüfe die Reihenfolge der Abbuchungen im Tab <b>Zahlungen</b>.`);
   if (backupFaellig()) warn.push(`💾 ${S.lastBackup ? "Deine letzte Sicherung ist " + tageSeitSicherung() + " Tage her." : "Du hast deine Daten noch nie gesichert."} Sie liegen nur auf diesem Gerät.<br><button class="btn sm" data-act="backup" style="margin-top:8px">Jetzt sichern</button>`);
   const next = [...Z.ev, ...events(...addMonths(y, m, 1))].filter(e => e.date >= t && e.typ !== "var").slice(0, 6);
   const zinsM = Math.min(zinsJetzt, ratenM), tilgM = Math.max(0, ratenM - zinsM);
@@ -703,24 +719,77 @@ function bindQuick(){
 
 function monthNav(){ const t = today(), [y, m] = addMonths(t.getFullYear(), t.getMonth(), mon); return [y, m, `<div class="monthnav"><button class="iconbtn" data-mon="-1" aria-label="Vormonat">‹</button><b>${monthLabel(y, m)}</b><button class="iconbtn" data-mon="1" aria-label="Nächster Monat">›</button></div>`]; }
 
+/* ---------- Kontostand & Dispo ---------- */
+const ymKey = (y, m) => y + "-" + String(m + 1).padStart(2, "0");
+const r2 = v => Math.round(v * 100) / 100;
+// Kontostand am 1. eines Monats: eingetragener Wert, für spätere Monate aus den Vormonaten fortgeschrieben
+function startSaldoFuer(y, m){
+  if (S.startSaldo == null) return null;
+  const t = today(), base = S.startSaldoMonat || ymKey(t.getFullYear(), t.getMonth());
+  let [by, bm] = base.split("-").map(Number); bm -= 1;
+  let bal = +S.startSaldo, guard = 0;
+  while ((by < y || (by === y && bm < m)) && guard++ < 120) { bal += sum(events(by, bm), e => e.betrag); [by, bm] = addMonths(by, bm, 1); }
+  return by === y && bm === m ? bal : null; // Monate vor dem Stichtag: unbekannt
+}
+// Tagesgenauer Verlauf eines Monats inkl. Dispozinsen
+function kontoverlauf(y, m){
+  const start = startSaldoFuer(y, m); if (start == null) return null;
+  const ev = events(y, m), n = dim(y, m), z = (+S.dispoZins || 0) / 100 / 365;
+  let bal = start, min = start, minTag = 1, zinsen = 0, tageMinus = 0, lastNeg = 0, i = 0;
+  for (let d = 1; d <= n; d++) {
+    while (i < ev.length && ev[i].date.getDate() === d) bal += ev[i++].betrag;
+    if (bal < min) { min = bal; minTag = d; }
+    if (bal < 0) { zinsen += -bal * z; tageMinus++; lastNeg = d; }
+  }
+  return {start, ende: bal, min, minTag, zinsen, tageMinus, lastNeg};
+}
+// Erster Monat (ab y/m), in dem das Konto am Monatsende wieder im Plus ist
+function dispoEnde(y, m){
+  for (let k = 0; k < 36; k++) { const [yy, mm] = addMonths(y, m, k), K = kontoverlauf(yy, mm); if (!K) return null; if (K.ende >= 0) return {y: yy, m: mm, tag: K.lastNeg + 1, k}; }
+  return null;
+}
+function dispoText(y, m, K){
+  const raus = dispoEnde(y, m);
+  return `Du startest den ${MONATE[m]} im Dispo mit <b>${fm(K.start)}</b>. ` +
+    (raus && raus.k === 0 ? `Voraussichtlich bist du ab dem <b>${raus.tag}. ${MONATE[m]}</b> wieder im Plus.`
+      : raus ? `Am Monatsende stehst du bei ca. <b>${fm(K.ende)}</b>. Raus aus dem Dispo voraussichtlich im <b>${MONATE[raus.m]} ${raus.y}</b>.`
+      : `Mit den aktuellen Zahlen kommst du in den nächsten 3 Jahren nicht aus dem Dispo – plane monatlich etwas zum Abbau ein.`) +
+    (K.zinsen > 0.005 ? ` Dispozinsen diesen Monat: ca. <b>${fm(K.zinsen)}</b>.` : (+S.dispoZins ? "" : ` Trag im Tab <b>Zahlungen</b> deinen Dispozins ein, dann siehst du, was dich das kostet.`));
+}
+let saldoSign = null;
+
 function vKalender(){
   const [y, m, nav] = monthNav(), Z = monatsZahlen(y, m), t = today();
-  let bal = +S.startSaldo || 0, html = "", lastDay = null;
+  const start = startSaldoFuer(y, m), K = kontoverlauf(y, m), istBasis = S.startSaldoMonat === ymKey(y, m);
+  const sign = saldoSign ?? (start != null && start < 0 ? -1 : 1);
+  let bal = start ?? 0, html = "";
   const groups = {};
   Z.ev.forEach(e => { const d = e.date.getDate(); (groups[d] = groups[d] || []).push(e); });
   Object.keys(groups).map(Number).sort((a, b) => a - b).forEach(d => {
     const evs = groups[d]; evs.forEach(e => bal += e.betrag);
     const isToday = y === t.getFullYear() && m === t.getMonth() && d === t.getDate();
     const wd = new Date(y, m, d).toLocaleDateString("de-DE", {weekday:"short"});
-    html += `<div class="daygrp ${isToday ? "today" : ""}"><span>${wd}, ${d}. ${MONATE[m]}${isToday ? " · heute" : ""}</span><span class="bal ${bal < 0 ? "neg" : ""}">${S.startSaldo == null ? "Saldo seit 1.: " : "Konto: "}${fm(bal)}</span></div><div class="card" style="padding:4px 14px;margin-bottom:4px">${evs.map(e => evRow(e)).join("")}</div>`;
+    html += `<div class="daygrp ${isToday ? "today" : ""}"><span>${wd}, ${d}. ${MONATE[m]}${isToday ? " · heute" : ""}</span><span class="bal ${bal < 0 ? "neg" : ""}">${start == null ? "Saldo seit 1.: " : "Konto: "}${fm(bal)}</span></div><div class="card" style="padding:4px 14px;margin-bottom:4px">${evs.map(e => evRow(e)).join("")}</div>`;
   });
+  const rahmen = +S.dispoRahmen || 0;
   return `${nav}
   <div class="card">
     <div class="grid2">
       <div class="stat"><div class="l">Eingänge</div><div class="v pos">${fm(Z.ein)}</div></div>
       <div class="stat"><div class="l">Abgänge</div><div class="v">${fm(Z.fix + Z.kredit + Z.variabel)}</div></div>
     </div>
-    <div class="field" style="margin:12px 0 0"><label>Kontostand am Monatsanfang (optional)</label><input id="startSaldo" inputmode="decimal" placeholder="z. B. 1.200,00" value="${S.startSaldo == null ? "" : esc(String(S.startSaldo).replace(".", ","))}"><div class="hint">Trag ihn ein, dann siehst du bei jedem Tag deinen voraussichtlichen Kontostand und wirst gewarnt, falls das Konto ins Minus rutscht.</div></div>
+    <div class="field" style="margin:14px 0 0"><label>Kontostand am 1. ${MONATE[m]}</label>
+      <div class="seg sign" style="margin-bottom:8px"><button data-sign="1" class="${sign > 0 ? "on" : ""}">＋ Guthaben</button><button data-sign="-1" class="${sign < 0 ? "on minus" : ""}">− im Minus / Dispo</button></div>
+      <div class="saldo ${sign < 0 ? "minus" : ""}"><span>${sign < 0 ? "−" : "+"}</span><input id="startSaldo" inputmode="decimal" placeholder="z. B. 850,00" autocomplete="off" value="${start == null ? "" : Math.abs(r2(start)).toLocaleString("de-DE", {minimumFractionDigits: 2, maximumFractionDigits: 2})}"><span>€</span></div>
+      <div class="hint">${start != null && !istBasis ? "Aus dem Vormonat fortgeschrieben – du kannst ihn mit deinem echten Kontostand überschreiben." : "Trag deinen Kontostand ein, dann siehst du für jeden Tag, wo dein Konto steht."}</div></div>
+    ${K && K.tageMinus ? `<div class="preview" style="margin:12px 0 0">${K.start < 0 ? dispoText(y, m, K) : `Dein Konto ist an <b>${K.tageMinus} Tagen</b> im Minus (tiefster Stand ${fm(K.min)} am ${K.minTag}.).${K.zinsen > 0.005 ? ` Dispozinsen ca. <b>${fm(K.zinsen)}</b>.` : ""}`}${rahmen && K.min < -rahmen ? `<br><b class="neg">Achtung: Dein Dispo-Rahmen von ${fm(rahmen)} reicht nicht (tiefster Stand ${fm(K.min)} am ${K.minTag}.).</b>` : ""}</div>` : ""}
+    <details style="margin-top:12px" ${sign < 0 && !(+S.dispoZins) ? "open" : ""}><summary class="small tap">Dispo-Einstellungen${+S.dispoZins ? ` · ${pct.format(+S.dispoZins)} %` : ""}${rahmen ? ` · Rahmen ${fm0(rahmen)}` : ""}</summary>
+      <div class="grid2" style="margin-top:10px">
+        <div class="field" style="margin:0"><label>Dispozins p. a. (%)</label><input id="dispoZins" inputmode="decimal" placeholder="z. B. 12,5" value="${S.dispoZins == null ? "" : esc(String(S.dispoZins).replace(".", ","))}"></div>
+        <div class="field" style="margin:0"><label>Dispo-Rahmen (€)</label><input id="dispoRahmen" inputmode="decimal" placeholder="z. B. 2.000" value="${S.dispoRahmen == null ? "" : esc(String(S.dispoRahmen).replace(".", ","))}"></div>
+      </div>
+      <div class="hint" style="margin-top:6px">Steht im Kontoauszug oder in der Banking-App. Der Dispo ist meist der teuerste Kredit – ihn zuerst abzubauen spart am meisten.</div>
+    </details>
   </div>
   ${html || `<div class="card empty">In diesem Monat ist nichts geplant.</div>`}
   <p class="small" style="text-align:center;margin-top:14px">Tippe auf einen Eintrag, um ihn zu bearbeiten.</p>`;
@@ -885,7 +954,15 @@ function render(){
 }
 function bindView(){
   const ss = document.getElementById("startSaldo");
-  if (ss) ss.onchange = () => { const v = parseNum(ss.value); S.startSaldo = isNaN(v) ? null : v; save(); render(); };
+  if (ss) ss.onchange = () => {
+    const [y, m] = addMonths(today().getFullYear(), today().getMonth(), mon), raw = ss.value.trim(), v = parseNum(raw);
+    if (raw === "" || isNaN(v)) { if (S.startSaldoMonat === ymKey(y, m) || raw === "") { S.startSaldo = null; S.startSaldoMonat = null; } }
+    else { const sign = /^[-−]/.test(raw) ? -1 : (saldoSign ?? (startSaldoFuer(y, m) < 0 ? -1 : 1)); S.startSaldo = r2(sign * Math.abs(v)); S.startSaldoMonat = ymKey(y, m); saldoSign = null; }
+    save(); render();
+  };
+  const dz = document.getElementById("dispoZins"), dr = document.getElementById("dispoRahmen");
+  if (dz) dz.onchange = () => { const v = parseNum(dz.value); S.dispoZins = isNaN(v) ? null : Math.abs(v); save(); render(); };
+  if (dr) dr.onchange = () => { const v = parseNum(dr.value); S.dispoRahmen = isNaN(v) ? null : Math.abs(v); save(); render(); };
   const ex = document.getElementById("extra");
   if (ex) {
     ex.oninput = () => { document.getElementById("extraLbl").textContent = fm(+ex.value); };
@@ -896,8 +973,14 @@ function bindView(){
 }
 function go(v){ if (!VIEWS[v]) v = "uebersicht"; view = v; if (location.hash !== "#" + v) { try { history.replaceState(null, "", "#" + v); } catch(e) {} } render(); window.scrollTo(0, 0); }
 document.addEventListener("click", e => {
-  const el = e.target.closest("[data-go],[data-new],[data-edit],[data-act],[data-mon],[data-strat],[data-badge],[data-sonder]");
+  const el = e.target.closest("[data-go],[data-new],[data-edit],[data-act],[data-mon],[data-strat],[data-badge],[data-sonder],[data-sign]");
   if (!el) return;
+  if (el.dataset.sign) { // Vorzeichen des Kontostands umschalten
+    const sign = +el.dataset.sign, [y, m] = addMonths(today().getFullYear(), today().getMonth(), mon), v = parseNum(document.getElementById("startSaldo").value);
+    if (!isNaN(v) && v !== 0) { S.startSaldo = r2(sign * Math.abs(v)); S.startSaldoMonat = ymKey(y, m); saldoSign = null; save(); }
+    else saldoSign = sign;
+    render(); return;
+  }
   if (el.dataset.badge) { const b = erfolgeListe().find(x => x.id === el.dataset.badge); if (b) toast((b.done ? b.icon + " " : "🔒 ") + b.d + (b.done ? " ✓" : "")); }
   else if (el.dataset.sonder) openQuick("sonder", el.dataset.sonder);
   else if (el.dataset.act === "quick") openQuick();
@@ -906,7 +989,7 @@ document.addEventListener("click", e => {
   else if (el.dataset.go) go(el.dataset.go);
   else if (el.dataset.new) openEdit(el.dataset.new);
   else if (el.dataset.edit) openEdit(el.dataset.edit, el.dataset.id);
-  else if (el.dataset.mon) { mon += +el.dataset.mon; render(); }
+  else if (el.dataset.mon) { mon += +el.dataset.mon; saldoSign = null; render(); }
   else if (el.dataset.strat) { S.strategie = el.dataset.strat; save(); render(); }
   else if (el.dataset.act === "close") closeSheet();
   else if (el.dataset.act === "settings") openSettings();
