@@ -293,6 +293,21 @@ function markBackup(){ S.lastBackup = Date.now(); save(); toast("Sicherung erste
 
 /* ---------- Berechnungen ---------- */
 // Restschuld eines Kredits zu einem Stichtag (Raten, deren Abbuchungstag <= Stichtag liegt, sind abgezogen)
+// Monatliche Zahlung eines Kredits bei einer Restschuld (vor den Zinsen dieses Monats).
+// Feste Rate – oder Prozent der Restschuld, mindestens X € (z. B. Rahmenkredit); Zinsen dabei extra oder enthalten.
+function kreditRate(k, rest){
+  rest = Math.max(0, rest); const z = rest * (+k.zins || 0) / 1200;
+  let pay = +k.rate || 0;
+  if (k.ratenart === "prozent") {
+    const t = Math.max(rest * (+k.prozent || 0) / 100, +k.mindestrate || 0);
+    pay = k.zinsenExtra === "nein" ? t : t + z;
+  }
+  return Math.min(pay, rest + z);
+}
+const aktuelleRate = k => kreditRate(k, kreditStand(k));
+const rateText = k => k.ratenart === "prozent"
+  ? `${pct.format(+k.prozent || 0)} % ${k.zinsenExtra === "nein" ? "Rate" : "Tilgung"}, mind. ${fm0(+k.mindestrate || 0)}${k.zinsenExtra === "nein" ? "" : " + Zinsen"}`
+  : fm(+k.rate || 0);
 function kreditStand(k, bis = today()){
   let rest = +k.restschuld || 0;
   if (!k.standDatum) return rest;
@@ -301,22 +316,22 @@ function kreditStand(k, bis = today()){
   while (guard++ < 1200 && rest > 0) {
     const pd = payDate(y, m, k.tag);
     if (pd > bis) break;
-    if (pd > s) rest = Math.max(0, rest + rest * (+k.zins || 0) / 1200 - (+k.rate || 0));
+    if (pd > s) rest = Math.max(0, rest + rest * (+k.zins || 0) / 1200 - kreditRate(k, rest));
     [y, m] = addMonths(y, m, 1);
   }
   return rest < 0.005 ? 0 : rest;
 }
 // Tilgungsplan eines einzelnen Kredits ab heute
 function tilgungsplan(k){
-  let rest = kreditStand(k); const r = (+k.zins || 0) / 1200, rate = +k.rate || 0;
+  let rest = kreditStand(k); const r = (+k.zins || 0) / 1200;
   const rows = []; let zinsen = 0;
   if (rest <= 0) return {rest:0, months:0, zinsen:0, rows, endlos:false};
-  if (rate <= rest * r + 0.004) return {rest, months:Infinity, zinsen:Infinity, rows, endlos:true};
+  if (kreditRate(k, rest) <= rest * r + 0.004) return {rest, months:Infinity, zinsen:Infinity, rows, endlos:true};
   const t = today(); let [y, m] = [t.getFullYear(), t.getMonth()];
   if (payDate(y, m, k.tag) <= t) [y, m] = addMonths(y, m, 1);
   let n = 0;
   while (rest > 0.005 && n < 1200) {
-    const z = rest * r, pay = Math.min(rate, rest + z);
+    const z = rest * r, pay = kreditRate(k, rest);
     rows.push({y, m, z, t: pay - z, pay, rest: rest + z - pay});
     zinsen += z; rest = rest + z - pay; n++; [y, m] = addMonths(y, m, 1);
   }
@@ -336,7 +351,7 @@ function events(y, m){
     if (k.standDatum && pd <= fromIso(k.standDatum)) return;
     const vorher = new Date(pd); vorher.setDate(vorher.getDate() - 1);
     const st = kreditStand(k, vorher); if (st <= 0) return;
-    const z = st * (+k.zins || 0) / 1200, pay = Math.min(+k.rate || 0, st + z);
+    const z = st * (+k.zins || 0) / 1200, pay = kreditRate(k, st);
     ev.push({date: pd, name: k.name, betrag: -pay, typ: "kredit", ref: ["kredite", k.id], zins: z, tilg: pay - z, sub: "Zinsen " + fm(z) + " · Tilgung " + fm(pay - z)});
   });
   S.buchungen.forEach(b => { const d = fromIso(b.datum); if (d.getFullYear() === y && d.getMonth() === m) ev.push({date: d, name: b.notiz || b.kategorie || "Ausgabe", betrag: -(+b.betrag || 0), typ: "var", kat: b.kategorie, ref: ["buchungen", b.id], sub: (b.kategorie || "Ausgabe") + " · variabel"}); });
@@ -354,14 +369,14 @@ function monatsZahlen(y, m){
 }
 // Schuldenabbau mehrerer Kredite simulieren
 function simuliere(extra, strategie, rollover){
-  const ls = aktiveKredite().map(k => ({id: k.id, name: k.name, rest: kreditStand(k), zins: +k.zins || 0, rate: +k.rate || 0, done: null, zinsen: 0}));
-  const budget = sum(ls, l => l.rate) + (rollover ? extra : 0);
+  const ls = aktiveKredite().map(k => ({id: k.id, k, name: k.name, rest: kreditStand(k), zins: +k.zins || 0, done: null, zinsen: 0}));
+  // Mit Plan bleibt die gesamte Monatszahlung gleich: frei werdende Raten fließen in den nächsten Kredit.
+  const budget = sum(ls, l => kreditRate(l.k, l.rest)) + (rollover ? extra : 0);
   const verlauf = [sum(ls, l => l.rest)];
   let n = 0, zinsen = 0;
   while (ls.some(l => l.rest > 0.005) && n < 600) {
     n++; let avail = budget;
-    ls.forEach(l => { if (l.rest > 0) { const z = l.rest * l.zins / 1200; l.rest += z; l.zinsen += z; zinsen += z; } });
-    ls.forEach(l => { if (l.rest > 0) { const p = Math.min(l.rate, l.rest); l.rest -= p; avail -= p; } });
+    ls.forEach(l => { if (l.rest > 0) { const p = kreditRate(l.k, l.rest), z = l.rest * l.zins / 1200; l.rest += z - p; l.zinsen += z; zinsen += z; avail -= p; } });
     if (rollover) {
       const order = ls.filter(l => l.rest > 0.005).sort(strategie === "lawine" ? (a, b) => b.zins - a.zins || a.rest - b.rest : (a, b) => a.rest - b.rest || b.zins - a.zins);
       for (const l of order) { if (avail <= 0.004) break; const p = Math.min(avail, l.rest); l.rest -= p; avail -= p; }
@@ -393,7 +408,11 @@ const ENT = {
     {k:"restschuld", label:"Aktuelle Restschuld (€)", type:"num", req:1, ph:"12.500,00"},
     {k:"standDatum", label:"Restschuld gilt zum", type:"date", def: () => iso(today()), hint:"Ab diesem Datum rechnet die App jede Rate automatisch ab. Steht z. B. im Kontoauszug des Kredits."},
     {k:"zins", label:"Zinssatz p. a. (%)", type:"num", req:1, ph:"6,49", hint:"Am besten den Sollzins (gebundenen Sollzins) aus dem Vertrag nehmen."},
+    {k:"ratenart", label:"Wie wird zurückgezahlt?", type:"select", opts: [["fest", "Feste monatliche Rate"], ["prozent", "Prozent der Restschuld, mind. X € (z. B. Rahmenkredit)"]], def:"fest"},
     {k:"rate", label:"Monatliche Rate (€)", type:"num", req:1, ph:"320,00"},
+    {k:"prozent", label:"Prozent der Restschuld pro Monat (%)", type:"num", req:1, ph:"1", hint:"Wird jeden Monat neu von der aktuellen Restschuld berechnet – die Rate sinkt also mit der Zeit."},
+    {k:"mindestrate", label:"Mindestens (€ pro Monat)", type:"num", req:1, ph:"100,00", hint:"Wenn die Prozente weniger ergeben, wird dieser Betrag gezahlt."},
+    {k:"zinsenExtra", label:"Und die Zinsen?", type:"select", opts: [["ja", "Kommen zusätzlich dazu (Prozent = Tilgung)"], ["nein", "Sind schon enthalten (Prozent = ganze Rate)"]], def:"ja", hint:"Schau in deinen Vertrag: Steht dort „Tilgung“ → zusätzlich. Steht „Rate“ oder „Monatsrate“ → enthalten."},
     {k:"tag", label:"Abbuchung am (Tag im Monat)", type:"select", opts: dayOpts, def: 1},
     {k:"ursprung", label:"Ursprünglicher Kreditbetrag (€, optional)", type:"num", ph:"20.000,00", hint:"Für die Fortschrittsanzeige."}]},
   buchungen: {title: "Variable Ausgabe", fields: [
@@ -417,7 +436,7 @@ function readForm(fields, root){
     let v = el.value.trim();
     if (f.type === "num") { v = v === "" ? null : parseNum(v); if (v !== null && (isNaN(v) || v < 0)) { box.classList.add("err"); ok = false; return; } }
     if (f.type === "select" && (f.k === "tag" || f.k === "startMonat")) v = +v;
-    if (f.req && (v === "" || v === null)) { box.classList.add("err"); ok = false; return; }
+    if (f.req && (v === "" || v === null) && box.style.display !== "none") { box.classList.add("err"); ok = false; return; }
     box.classList.remove("err"); o[f.k] = v;
   });
   return ok ? o : null;
@@ -431,16 +450,24 @@ function openEdit(ent, id){
   const root = document.getElementById("sheetBody");
   if (ent === "ausgaben") { const iv = root.querySelector('[name="intervall"]'), sm = root.querySelector('[data-f="startMonat"]'); const upd = () => sm.style.display = iv.value === "monatlich" ? "none" : ""; iv.onchange = upd; upd(); }
   if (ent === "kredite") {
+    const art = root.querySelector('[name="ratenart"]'), show = (k, on) => root.querySelector(`[data-f="${k}"]`).style.display = on ? "" : "none";
+    const updArt = () => { const p = art.value === "prozent"; show("rate", !p); ["prozent", "mindestrate", "zinsenExtra"].forEach(k => show(k, p)); };
     const prev = () => {
       const g = n => parseNum(root.querySelector(`[name="${n}"]`).value);
-      const rest = g("restschuld"), zins = g("zins"), rate = g("rate"), el = document.getElementById("kprev");
-      if (!(rest > 0) || isNaN(zins) || !(rate > 0)) { el.innerHTML = '<span class="small">Trag Restschuld, Zins und Rate ein – dann siehst du hier sofort, wie viel deiner Rate Zinsen sind.</span>'; return; }
-      const z = rest * zins / 1200;
-      if (rate <= z) { el.innerHTML = `<b style="color:var(--danger)">Achtung:</b> Die Rate (${fm(rate)}) deckt nicht einmal die Zinsen (${fm(z)}/Monat). Die Schuld wächst!`; return; }
-      const p = tilgungsplan({restschuld: rest, zins, rate, tag: 1});
-      el.innerHTML = `Von deiner Rate sind aktuell <b>${fm(z)} Zinsen</b> und <b>${fm(rate - z)} Tilgung</b>.<br>Abbezahlt in ca. <b>${monthsLabel(p.months)}</b>, Zinsen insgesamt noch ca. <b>${fm(p.zinsen)}</b>.`;
+      const k = {restschuld: g("restschuld"), zins: g("zins"), rate: g("rate"), ratenart: art.value, prozent: g("prozent"), mindestrate: g("mindestrate") || 0, zinsenExtra: root.querySelector('[name="zinsenExtra"]').value, tag: 1};
+      const el = document.getElementById("kprev"), rest = k.restschuld;
+      const fehlt = !(rest > 0) || isNaN(k.zins) || (k.ratenart === "prozent" ? !(k.prozent > 0 || k.mindestrate > 0) : !(k.rate > 0));
+      if (fehlt) { el.innerHTML = '<span class="small">Trag Restschuld, Zins und Rate ein – dann siehst du hier sofort, wie viel deiner Rate Zinsen sind.</span>'; return; }
+      const z = rest * k.zins / 1200, rate = kreditRate(k, rest);
+      if (rate <= z + 0.004) { el.innerHTML = `<b style="color:var(--danger)">Achtung:</b> Die Rate (${fm(rate)}) deckt nicht einmal die Zinsen (${fm(z)}/Monat). Die Schuld wächst!`; return; }
+      const p = tilgungsplan(k);
+      const letzte = p.rows.length ? p.rows[Math.max(0, p.rows.length - 2)].pay : rate;
+      el.innerHTML = `Deine nächste Rate: <b>${fm(rate)}</b> – davon <b>${fm(z)} Zinsen</b> und <b>${fm(rate - z)} Tilgung</b>.` +
+        (k.ratenart === "prozent" ? `<br>Die Rate sinkt mit der Restschuld bis auf den Mindestbetrag (zuletzt ca. ${fm(letzte)}).` : "") +
+        `<br>Abbezahlt in ca. <b>${monthsLabel(p.months)}</b>, Zinsen insgesamt noch ca. <b>${fm(p.zinsen)}</b>.`;
     };
-    root.querySelectorAll("input").forEach(i => i.addEventListener("input", prev)); prev();
+    art.addEventListener("change", () => { updArt(); prev(); }); updArt();
+    root.querySelectorAll("input,select").forEach(i => { i.addEventListener("input", prev); i.addEventListener("change", prev); }); prev();
   }
   document.getElementById("fsave").onclick = () => {
     const o = readForm(cfg.fields, root); if (!o) { toast("Bitte die rot markierten Felder prüfen"); return; }
@@ -507,13 +534,13 @@ function vUebersicht(){
   const fixNorm = sum(S.ausgaben, ausgabeMonatlich), fixMon = sum(S.ausgaben.filter(a => a.intervall === "monatlich" || !a.intervall), a => +a.betrag || 0);
   const ruecklage = fixNorm - fixMon;
   const einM = sum(S.einnahmen, e => +e.betrag || 0);
-  const ratenM = sum(aktiveKredite(), k => +k.rate || 0);
+  const ratenM = sum(aktiveKredite(), aktuelleRate);
   const schnitt = einM - fixNorm - ratenM;
   const schuld = sum(S.kredite, k => kreditStand(k));
   const zinsJetzt = sum(S.kredite, k => kreditStand(k) * (+k.zins || 0) / 1200);
   const base = simuliere(0, S.strategie, false), plan = simuliere(+S.extra || 0, S.strategie, true);
   const warn = [];
-  S.kredite.forEach(k => { const st = kreditStand(k); if (st > 0 && (+k.rate || 0) <= st * (+k.zins || 0) / 1200) warn.push(`Bei <b>${esc(k.name)}</b> deckt die Rate nicht die Zinsen – die Schuld wächst.`); });
+  S.kredite.forEach(k => { const st = kreditStand(k); if (st > 0 && kreditRate(k, st) <= st * (+k.zins || 0) / 1200 + 0.004) warn.push(`Bei <b>${esc(k.name)}</b> deckt die Rate nicht die Zinsen – die Schuld wächst.`); });
   const K = kontoverlauf(y, m), rahmen = +S.dispoRahmen || 0;
   if (K && rahmen && K.min < -rahmen) warn.push(`🚨 Dein Dispo-Rahmen von ${fm(rahmen)} reicht diesen Monat voraussichtlich nicht (tiefster Stand ${fm(K.min)} am ${K.minTag}.). Dann können Abbuchungen platzen.`);
   if (K && K.start < 0) warn.push(`🏦 ${dispoText(y, m, K)}`);
@@ -584,7 +611,7 @@ function schuldFortschritt(){
 }
 function erfolgeListe(){
   const F = schuldFortschritt(), ak = aktiveKredite();
-  const uebrig = sum(S.einnahmen, e => +e.betrag || 0) - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, k => +k.rate || 0);
+  const uebrig = sum(S.einnahmen, e => +e.betrag || 0) - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, aktuelleRate);
   const L = [
     {id:"start", icon:"🚀", t:"Erster Schritt", d:"Ersten Kredit eingetragen", done: S.kredite.length > 0},
     {id:"ueberblick", icon:"🔍", t:"Voller Überblick", d:"Einnahmen, Fixkosten und Kredite eingetragen", done: S.einnahmen.length && S.ausgaben.length && S.kredite.length},
@@ -799,12 +826,12 @@ function vKredite(){
   if (!S.kredite.length) return `<div class="card"><div class="empty">Noch keine Kredite eingetragen.<br><br><button class="btn" data-new="kredite">+ Kredit hinzufügen</button></div></div>`;
   const ks = [...S.kredite].sort((a, b) => (+b.zins || 0) - (+a.zins || 0));
   return ks.map(k => {
-    const st = kreditStand(k), p = tilgungsplan(k), z = st * (+k.zins || 0) / 1200, rate = +k.rate || 0;
+    const st = kreditStand(k), p = tilgungsplan(k), z = st * (+k.zins || 0) / 1200, rate = kreditRate(k, st);
     const ursprung = +k.ursprung || +k.basis || 0, prog = ursprung > 0 ? Math.min(100, Math.max(0, (1 - st / ursprung) * 100)) : null;
     const byYear = {};
     p.rows.forEach(r => { const o = byYear[r.y] = byYear[r.y] || {z:0, t:0, pay:0, rest:0}; o.z += r.z; o.t += r.t; o.pay += r.pay; o.rest = r.rest; });
     return `<div class="card loan">
-      <div style="display:flex;align-items:start;gap:8px"><div style="flex:1"><h3>${esc(k.name)}</h3><div class="meta">${esc(k.bank || "")}${k.bank ? " · " : ""}${pct.format(+k.zins || 0)} % p. a. · ${fm(rate)} am ${k.tag}.</div></div><button class="add" data-edit="kredite" data-id="${esc(k.id)}">Bearbeiten</button></div>
+      <div style="display:flex;align-items:start;gap:8px"><div style="flex:1"><h3>${esc(k.name)}</h3><div class="meta">${esc(k.bank || "")}${k.bank ? " · " : ""}${pct.format(+k.zins || 0)} % p. a. · ${rateText(k)} am ${k.tag}.${k.ratenart === "prozent" && st > 0 ? `<br>Rate sinkt mit der Restschuld – aktuell <b>${fm(rate)}</b>${(+k.mindestrate || 0) >= st * (+k.prozent || 0) / 100 ? " (Mindestbetrag greift)" : ""}` : ""}</div></div><button class="add" data-edit="kredite" data-id="${esc(k.id)}">Bearbeiten</button></div>
       ${st > 0 ? `<button class="btn sec sm" data-sonder="${esc(k.id)}" style="margin:-4px 0 12px">⚡ Sondertilgung buchen</button>` : ""}
       ${st <= 0 ? `<div class="big2 pos">Abbezahlt 🎉</div>` : `
       <div class="grid2">
@@ -873,7 +900,7 @@ function vPlan(){
   if (!ak.length) return `<div class="card"><div class="empty">${S.kredite.length ? "Alle Kredite sind abbezahlt – du bist schuldenfrei! 🎉" : "Trag zuerst deine Kredite ein, dann berechnet die App deinen Weg aus den Schulden."}<br><br>${S.kredite.length ? "" : `<button class="btn" data-new="kredite">+ Kredit hinzufügen</button>`}</div></div>`;
   const extra = +S.extra || 0, base = simuliere(0, S.strategie, false), plan = simuliere(extra, S.strategie, true);
   const t = today(), Z = monatsZahlen(t.getFullYear(), t.getMonth());
-  const frei = sum(S.einnahmen, e => +e.betrag || 0) - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, k => +k.rate || 0);
+  const frei = sum(S.einnahmen, e => +e.betrag || 0) - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, aktuelleRate);
   const sliderMax = Math.max(500, Math.ceil(Math.max(frei, extra) / 50) * 50);
   const gespart = base.endlos ? null : base.zinsen - plan.zinsen, schneller = base.endlos ? null : base.months - plan.months;
   const order = [...plan.ls].sort((a, b) => (a.done ?? 1e9) - (b.done ?? 1e9));
