@@ -180,6 +180,7 @@ textarea.json{width:100%;min-height:120px;font-family:ui-monospace,Menlo,Consola
 .qamt{display:flex;align-items:center;justify-content:center;gap:6px;background:var(--grad-soft);border-radius:24px;padding:16px;margin-bottom:14px}
 .qamt input{border:0;background:transparent;font-size:40px;font-weight:800;width:100%;max-width:220px;text-align:right;outline:none;color:var(--accent);font-variant-numeric:tabular-nums}
 .qamt span{font-size:34px;font-weight:800;color:var(--accent)}
+.qamt.plus input,.qamt.plus span{color:var(--pos)}
 .qamt.err{box-shadow:inset 0 0 0 2px var(--danger)}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
 .chip{border:1.5px solid var(--line);background:#fff;border-radius:999px;padding:8px 13px;font-size:13.5px;font-weight:600;cursor:pointer}
@@ -252,6 +253,8 @@ function migrate(o){
 // Alle Daten liegen ausschließlich im Speicher dieses Browsers (localStorage) – kein Server, keine Cloud.
 let S = blank(), storageOk = true;
 try { const r = localStorage.getItem(KEY); if (r) S = migrate(JSON.parse(r)); } catch(e) { storageOk = false; }
+const istEinmalig = e => e.art === "einmalig";
+const einnahmenMonatlich = () => sum(S.einnahmen.filter(e => !istEinmalig(e)), e => +e.betrag || 0);
 const hasData = () => S.einnahmen.length + S.ausgaben.length + S.kredite.length + S.buchungen.length > 0;
 
 function save(){
@@ -344,7 +347,10 @@ const ausgabeMonatlich = a => (+a.betrag || 0) / (INTERVALLE[a.intervall] || INT
 // Alle Zahlungen eines Monats, sortiert nach Datum
 function events(y, m){
   const ev = [];
-  S.einnahmen.forEach(e => ev.push({date: payDate(y, m, e.tag), name: e.name, betrag: +e.betrag || 0, typ: "ein", ref: ["einnahmen", e.id], sub: "Einnahme"}));
+  S.einnahmen.forEach(e => {
+    if (!istEinmalig(e)) ev.push({date: payDate(y, m, e.tag), name: e.name, betrag: +e.betrag || 0, typ: "ein", ref: ["einnahmen", e.id], sub: "Einnahme"});
+    else if (e.datum) { const d = fromIso(e.datum); if (d.getFullYear() === y && d.getMonth() === m) ev.push({date: d, name: e.name, betrag: +e.betrag || 0, typ: "ein", einmalig: true, ref: ["einnahmen", e.id], sub: "Einmalige Einnahme"}); }
+  });
   S.ausgaben.forEach(a => { if (ausgabeFaellig(a, m)) ev.push({date: payDate(y, m, a.tag), name: a.name, betrag: -(+a.betrag || 0), typ: "fix", kat: a.kategorie, ref: ["ausgaben", a.id], sub: (a.kategorie || "Fixkosten") + (a.intervall && a.intervall !== "monatlich" ? " · " + INTERVALLE[a.intervall][0] : "")}); });
   S.kredite.forEach(k => {
     const pd = payDate(y, m, k.tag);
@@ -392,9 +398,11 @@ const monthsToDate = n => { const t = today(); return new Date(t.getFullYear(), 
 const dayOpts = Array.from({length:31}, (_, i) => [i + 1, i + 1 + "."]);
 const ENT = {
   einnahmen: {title: "Einnahme", fields: [
+    {k:"art", label:"Wie oft?", type:"select", opts: [["monatlich", "Jeden Monat (z. B. Gehalt)"], ["einmalig", "Einmalig (z. B. Bonus, Steuererstattung, Verkauf)"]], def:"monatlich"},
     {k:"name", label:"Bezeichnung", type:"text", req:1, ph:"z. B. Gehalt, Kindergeld"},
-    {k:"betrag", label:"Betrag netto (€ pro Monat)", type:"num", req:1, ph:"2.150,00"},
-    {k:"tag", label:"Geht ein am (Tag im Monat)", type:"select", opts: dayOpts, def: 1}]},
+    {k:"betrag", label:"Betrag netto (€)", type:"num", req:1, ph:"2.150,00"},
+    {k:"tag", label:"Geht ein am (Tag im Monat)", type:"select", opts: dayOpts, def: 1},
+    {k:"datum", label:"Geht ein am (Datum)", type:"date", def: () => iso(today())}]},
   ausgaben: {title: "Fixkosten", fields: [
     {k:"name", label:"Wofür?", type:"text", req:1, ph:"z. B. Miete, Handyvertrag"},
     {k:"kategorie", label:"Kategorie", type:"select", opts: KATS.map(k => [k, KAT_ICON[k] + " " + k]), def:"Wohnen"},
@@ -441,13 +449,14 @@ function readForm(fields, root){
   });
   return ok ? o : null;
 }
-function openEdit(ent, id){
+function openEdit(ent, id, preset){
   const cfg = ENT[ent], obj = id ? S[ent].find(x => x.id === id) : null;
-  let body = cfg.fields.map(f => fieldHTML(f, obj || {})).join("");
+  let body = cfg.fields.map(f => fieldHTML(f, obj || preset || {})).join("");
   if (ent === "kredite") body += `<div class="preview" id="kprev"></div>`;
   body += `<div class="btnrow">${obj ? `<button class="btn sec" id="fdel" style="flex:0 0 auto;color:var(--danger);background:transparent">Löschen</button>` : ""}<button class="btn" id="fsave">Speichern</button></div>`;
   openSheet((obj ? "" : "Neu: ") + cfg.title, body);
   const root = document.getElementById("sheetBody");
+  if (ent === "einnahmen") { const a = root.querySelector('[name="art"]'), upd = () => { const e = a.value === "einmalig"; root.querySelector('[data-f="tag"]').style.display = e ? "none" : ""; root.querySelector('[data-f="datum"]').style.display = e ? "" : "none"; root.querySelector('[name="name"]').placeholder = e ? "z. B. Steuererstattung, Bonus" : "z. B. Gehalt, Kindergeld"; }; a.onchange = upd; upd(); }
   if (ent === "ausgaben") { const iv = root.querySelector('[name="intervall"]'), sm = root.querySelector('[data-f="startMonat"]'); const upd = () => sm.style.display = iv.value === "monatlich" ? "none" : ""; iv.onchange = upd; upd(); }
   if (ent === "kredite") {
     const art = root.querySelector('[name="ratenart"]'), show = (k, on) => root.querySelector(`[data-f="${k}"]`).style.display = on ? "" : "none";
@@ -486,7 +495,7 @@ function openEdit(ent, id){
 function openSheet(title, html){ document.getElementById("sheetTitle").textContent = title; const sb = document.getElementById("sheetBody"); sb.onclick = null; sb.innerHTML = html; document.body.classList.add("sheet-open"); document.getElementById("sheet").scrollTop = 0; }
 function closeSheet(){ document.body.classList.remove("sheet-open"); }
 let toastT; function toast(t){ const el = document.getElementById("toast"); el.textContent = t; el.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove("on"), 1800); }
-const dotIcon = e => e.typ === "ein" ? "💶" : e.typ === "kredit" ? "🏦" : (KAT_ICON[e.kat] || "📦");
+const dotIcon = e => e.typ === "ein" ? (e.einmalig ? "💰" : "💶") : e.typ === "kredit" ? "🏦" : (KAT_ICON[e.kat] || "📦");
 function evRow(e, extra = ""){
   return `<div class="row tap" data-edit="${e.ref[0]}" data-id="${esc(e.ref[1])}"><div class="dot ${e.typ}">${dotIcon(e)}</div><div class="grow"><div class="t">${esc(e.name)}</div><div class="s">${esc(e.sub)}</div></div><div><div class="amt ${e.betrag >= 0 ? "pos" : ""}">${e.betrag >= 0 ? "+" : "−"}${fm(Math.abs(e.betrag))}</div>${extra}</div></div>`;
 }
@@ -533,7 +542,7 @@ function vUebersicht(){
   if (!hasData()) return `<div class="card"><h2>Willkommen 👋</h2><p style="margin:0 0 12px">Mit dieser App siehst du genau, <b>wann</b> du <b>wie viel</b> <b>wofür</b> bezahlst, wie viel deiner Kreditraten Zinsen sind – und wann du schuldenfrei bist.</p><p class="small" style="margin:0 0 14px">So startest du:<br>1. Einnahmen eintragen (Gehalt usw.)<br>2. Fixkosten eintragen (Miete, Versicherungen, Abos…)<br>3. Kredite mit Zinssatz und Rate eintragen</p><div class="btnrow"><button class="btn" data-new="einnahmen">+ Einnahme</button><button class="btn sec" data-new="kredite">+ Kredit</button></div><div class="btnrow"><button class="btn sec" data-new="ausgaben">+ Fixkosten</button><button class="btn ghost" data-act="demo">Beispiel ansehen</button></div></div>`;
   const fixNorm = sum(S.ausgaben, ausgabeMonatlich), fixMon = sum(S.ausgaben.filter(a => a.intervall === "monatlich" || !a.intervall), a => +a.betrag || 0);
   const ruecklage = fixNorm - fixMon;
-  const einM = sum(S.einnahmen, e => +e.betrag || 0);
+  const einM = einnahmenMonatlich();
   const ratenM = sum(aktiveKredite(), aktuelleRate);
   const schnitt = einM - fixNorm - ratenM;
   const schuld = sum(S.kredite, k => kreditStand(k));
@@ -549,7 +558,8 @@ function vUebersicht(){
   const next = [...Z.ev, ...events(...addMonths(y, m, 1))].filter(e => e.date >= t && e.typ !== "var").slice(0, 6);
   const zinsM = Math.min(zinsJetzt, ratenM), tilgM = Math.max(0, ratenM - zinsM);
   const uebrig = einM - fixMon - ruecklage - ratenM;
-  const nochFrei = uebrig - Z.variabel;
+  const einmalM = sum(Z.ev.filter(e => e.einmalig), e => e.betrag);
+  const nochFrei = uebrig + einmalM - Z.variabel;
   const segs = [
     {l: "Fixkosten (monatlich)", v: fixMon, c: C.fix},
     {l: "Rücklagen (vierteljährl./jährl.)", v: ruecklage, c: C.rueck},
@@ -569,7 +579,7 @@ function vUebersicht(){
   <div class="card">
     <h2>Jeden Monat übrig</h2>
     <div class="money ${uebrig < 0 ? "neg" : ""}">${fm(uebrig)}</div>
-    <div class="small">nach Fixkosten, Rücklagen und Kreditraten${Z.variabel > 0 ? ` · im ${MONATE[m]} schon ${fm(Z.variabel)} variabel ausgegeben → <b style="color:var(--text)">noch ${fm(nochFrei)} frei</b>` : ""}</div>
+    <div class="small">nach Fixkosten, Rücklagen und Kreditraten${Z.variabel > 0 || einmalM > 0 ? ` · im ${MONATE[m]}${einmalM > 0 ? ` <b class="pos">+${fm(einmalM)}</b> einmalig` : ""}${einmalM > 0 && Z.variabel > 0 ? "," : ""}${Z.variabel > 0 ? ` schon ${fm(Z.variabel)} variabel ausgegeben` : ""} → <b style="color:var(--text)">noch ${fm(nochFrei)} frei</b>` : ""}</div>
   </div>
   <div class="card">
     <h2>Wohin dein Geld jeden Monat geht</h2>
@@ -611,11 +621,11 @@ function schuldFortschritt(){
 }
 function erfolgeListe(){
   const F = schuldFortschritt(), ak = aktiveKredite();
-  const uebrig = sum(S.einnahmen, e => +e.betrag || 0) - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, aktuelleRate);
+  const uebrig = einnahmenMonatlich() - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, aktuelleRate);
   const L = [
     {id:"start", icon:"🚀", t:"Erster Schritt", d:"Ersten Kredit eingetragen", done: S.kredite.length > 0},
-    {id:"ueberblick", icon:"🔍", t:"Voller Überblick", d:"Einnahmen, Fixkosten und Kredite eingetragen", done: S.einnahmen.length && S.ausgaben.length && S.kredite.length},
-    {id:"plus", icon:"💚", t:"Im Plus", d:"Jeden Monat bleibt Geld übrig", done: S.einnahmen.length > 0 && uebrig > 0},
+    {id:"ueberblick", icon:"🔍", t:"Voller Überblick", d:"Einnahmen, Fixkosten und Kredite eingetragen", done: einnahmenMonatlich() > 0 && S.ausgaben.length && S.kredite.length},
+    {id:"plus", icon:"💚", t:"Im Plus", d:"Jeden Monat bleibt Geld übrig", done: einnahmenMonatlich() > 0 && uebrig > 0},
     {id:"ruecklage", icon:"🐷", t:"Vorgesorgt", d:"Rücklagen für seltene Kosten eingeplant", done: S.ausgaben.some(a => a.intervall && a.intervall !== "monatlich")},
     {id:"plan", icon:"🎯", t:"Plan steht", d:"Monatliche Extra-Tilgung eingeplant", done: +S.extra > 0},
     {id:"turbo", icon:"⚡", t:"Turbo", d:"Erste Sondertilgung geleistet", done: S.sondertilgungen.length > 0},
@@ -687,14 +697,18 @@ function celebrate(list){
 let qMode = "ausgabe", qKat = "Lebensmittel", qKredit = null;
 function openQuick(mode = "ausgabe", kid){
   const ak = aktiveKredite();
-  qMode = ak.length ? mode : "ausgabe"; qKat = S.lastKat || "Lebensmittel"; qKredit = kid || (ak[0] && ak[0].id);
+  qMode = mode === "sonder" && !ak.length ? "ausgabe" : mode; qKat = S.lastKat || "Lebensmittel"; qKredit = kid || (ak[0] && ak[0].id);
   openSheet("Schnell erfassen", quickHTML()); bindQuick();
 }
 function quickHTML(){
   const ak = aktiveKredite();
-  return `${ak.length ? `<div class="seg qtabs"><button data-qm="ausgabe" class="${qMode === "ausgabe" ? "on" : ""}">💸 Ausgabe</button><button data-qm="sonder" class="${qMode === "sonder" ? "on" : ""}">⚡ Sondertilgung</button></div>` : ""}
-  <div class="qamt" id="qAmtBox"><input id="qBetrag" inputmode="decimal" placeholder="0,00" autocomplete="off" aria-label="Betrag"><span>€</span></div>
-  ${qMode === "ausgabe" ? `<div class="chips">${KATS.map(k => `<button class="chip ${k === qKat ? "on" : ""}" data-qk="${esc(k)}">${KAT_ICON[k]} ${esc(k)}</button>`).join("")}</div>
+  return `<div class="seg qtabs"><button data-qm="ausgabe" class="${qMode === "ausgabe" ? "on" : ""}">💸 Ausgabe</button><button data-qm="einnahme" class="${qMode === "einnahme" ? "on" : ""}">💰 Einnahme</button>${ak.length ? `<button data-qm="sonder" class="${qMode === "sonder" ? "on" : ""}">⚡ Tilgen</button>` : ""}</div>
+  <div class="qamt ${qMode === "einnahme" ? "plus" : ""}" id="qAmtBox"><input id="qBetrag" inputmode="decimal" placeholder="0,00" autocomplete="off" aria-label="Betrag"><span>€</span></div>
+  ${qMode === "einnahme" ? `<p class="small" style="margin:0 0 10px">Einmaliges Geld, z. B. Steuererstattung, Bonus, Verkauf oder ein Geldgeschenk. Regelmäßige Einnahmen wie dein Gehalt legst du unten unter „Einnahme“ an.</p>
+  <div class="field"><input id="qName" placeholder="Wofür? z. B. Steuererstattung" autocomplete="off"></div>
+  <div class="field"><label>Datum</label><input type="date" id="qDatum" value="${iso(today())}"></div>
+  <button class="btn block" id="qSave">Einnahme speichern</button>`
+  : qMode === "ausgabe" ? `<div class="chips">${KATS.map(k => `<button class="chip ${k === qKat ? "on" : ""}" data-qk="${esc(k)}">${KAT_ICON[k]} ${esc(k)}</button>`).join("")}</div>
   <div class="field"><input id="qNotiz" placeholder="Wofür? (optional)" autocomplete="off"></div>
   <div class="field"><label>Datum</label><input type="date" id="qDatum" value="${iso(today())}"></div>
   <button class="btn block" id="qSave">Ausgabe speichern</button>`
@@ -732,6 +746,9 @@ function bindQuick(){
     if (qMode === "ausgabe") {
       S.buchungen.push({id: uid(), betrag: v, kategorie: qKat, datum: document.getElementById("qDatum").value || iso(today()), notiz: document.getElementById("qNotiz").value.trim()});
       S.lastKat = qKat; toast("Ausgabe gespeichert ✓");
+    } else if (qMode === "einnahme") {
+      S.einnahmen.push({id: uid(), art: "einmalig", name: document.getElementById("qName").value.trim() || "Einmalige Einnahme", betrag: v, datum: document.getElementById("qDatum").value || iso(today()), tag: 1});
+      toast("Einnahme gespeichert 💰");
     } else {
       const k = S.kredite.find(x => x.id === qKredit); if (!k) return;
       const st = kreditStand(k), b = Math.min(v, st);
@@ -850,15 +867,17 @@ function vKredite(){
 
 function vBudget(){
   const [y, m, nav] = monthNav();
-  const ein = S.einnahmen, aus = [...S.ausgaben].sort((a, b) => (+a.tag) - (+b.tag));
-  const buch = S.buchungen.filter(b => { const d = fromIso(b.datum); return d.getFullYear() === y && d.getMonth() === m; }).sort((a, b) => b.datum.localeCompare(a.datum));
+  const ein = S.einnahmen.filter(e => !istEinmalig(e)), aus =[...S.ausgaben].sort((a, b) => (+a.tag) - (+b.tag));
+  const imMonat = x => { if (!x.datum) return false; const d = fromIso(x.datum); return d.getFullYear() === y && d.getMonth() === m; };
+  const buch = S.buchungen.filter(imMonat).sort((a, b) => b.datum.localeCompare(a.datum));
+  const einmal = S.einnahmen.filter(e => istEinmalig(e) && imMonat(e)).sort((a, b) => b.datum.localeCompare(a.datum));
   const proKat = {};
   S.ausgaben.forEach(a => proKat[a.kategorie || "Sonstiges"] = (proKat[a.kategorie || "Sonstiges"] || 0) + ausgabeMonatlich(a));
   const katSorted = Object.entries(proKat).sort((a, b) => b[1] - a[1]), RL = ruecklagen();
   const varKat = {}; buch.forEach(b => varKat[b.kategorie] = (varKat[b.kategorie] || 0) + (+b.betrag || 0));
   return `
-  <div class="card"><h2>Einnahmen<span class="sp"></span><button class="add" data-new="einnahmen">+ Neu</button></h2>
-    ${ein.length ? ein.map(e => `<div class="row tap" data-edit="einnahmen" data-id="${esc(e.id)}"><div class="dot ein">💶</div><div class="grow"><div class="t">${esc(e.name)}</div><div class="s">am ${e.tag}. jeden Monat</div></div><div class="amt pos">+${fm(+e.betrag)}</div></div>`).join("") + `<div class="row"><div class="grow"><b>Summe</b></div><div class="amt pos">${fm(sum(ein, e => +e.betrag || 0))}</div></div>` : `<div class="empty">Noch keine Einnahmen.</div>`}
+  <div class="card"><h2>Monatliche Einnahmen<span class="sp"></span><button class="add" data-new="einnahmen">+ Neu</button></h2>
+    ${ein.length ? ein.map(e => `<div class="row tap" data-edit="einnahmen" data-id="${esc(e.id)}"><div class="dot ein">💶</div><div class="grow"><div class="t">${esc(e.name)}</div><div class="s">am ${e.tag}. jeden Monat</div></div><div class="amt pos">+${fm(+e.betrag)}</div></div>`).join("") + `<div class="row"><div class="grow"><b>Summe</b></div><div class="amt pos">${fm(sum(ein, e => +e.betrag || 0))}</div></div>` : `<div class="empty">Noch keine monatlichen Einnahmen.</div>`}
   </div>
   <div class="card"><h2>Fixkosten<span class="sp"></span><button class="add" data-new="ausgaben">+ Neu</button></h2>
     ${aus.length ? aus.map(a => `<div class="row tap" data-edit="ausgaben" data-id="${esc(a.id)}"><div class="dot fix">${KAT_ICON[a.kategorie] || "📦"}</div><div class="grow"><div class="t">${esc(a.name)}</div><div class="s">${esc(a.kategorie || "")} · am ${a.tag}.${a.intervall && a.intervall !== "monatlich" ? " · " + INTERVALLE[a.intervall][0] + " ab " + MONATE[(+a.startMonat || 1) - 1] : ""}</div></div><div><div class="amt">${fm(+a.betrag)}</div>${a.intervall && a.intervall !== "monatlich" ? `<div class="small" style="text-align:right">Ø ${fm(ausgabeMonatlich(a))}/Mon.</div>` : ""}</div></div>`).join("") + `<div class="row"><div class="grow"><b>Ø pro Monat</b></div><div class="amt">${fm(sum(S.ausgaben, ausgabeMonatlich))}</div></div>` : `<div class="empty">Noch keine Fixkosten.</div>`}
@@ -871,6 +890,9 @@ function vBudget(){
   </div>` : ""}
   ${katSorted.length ? `<div class="card"><h2>Fixkosten nach Kategorie (Ø/Monat)</h2>${donut(katSorted.map(([k, v], i) => ({l: (KAT_ICON[k] || "📦") + " " + k, v, c: PAL[i % PAL.length]})), "pro Monat", fm0(sum(katSorted, x => x[1])))}</div>` : ""}
   ${nav}
+  <div class="card"><h2>Einmalige Einnahmen<span class="sp"></span><button class="add" data-act="einmalig">+ Neu</button></h2>
+    ${einmal.length ? einmal.map(e => `<div class="row tap" data-edit="einnahmen" data-id="${esc(e.id)}"><div class="dot ein">💰</div><div class="grow"><div class="t">${esc(e.name)}</div><div class="s">${fromIso(e.datum).toLocaleDateString("de-DE")} · einmalig</div></div><div class="amt pos">+${fm(+e.betrag)}</div></div>`).join("") + `<div class="row"><div class="grow"><b>Summe ${MONATE[m]}</b></div><div class="amt pos">+${fm(sum(einmal, e => +e.betrag || 0))}</div></div>` : `<div class="empty">Keine einmaligen Einnahmen in diesem Monat.<br><span class="small">Z. B. Steuererstattung, Bonus, Verkauf, Geldgeschenk.</span></div>`}
+  </div>
   <div class="card"><h2>Variable Ausgaben<span class="sp"></span><button class="add" data-new="buchungen">+ Neu</button></h2>
     ${Object.keys(varKat).length ? `<div style="margin-bottom:10px">${donut(Object.entries(varKat).sort((a, b) => b[1] - a[1]).map(([k, v], i) => ({l: (KAT_ICON[k] || "📦") + " " + k, v, c: PAL[i % PAL.length]})), "ausgegeben", fm0(sum(Object.values(varKat))))}</div>` : ""}
     ${buch.length ? buch.map(b => `<div class="row tap" data-edit="buchungen" data-id="${esc(b.id)}"><div class="dot var">${KAT_ICON[b.kategorie] || "📦"}</div><div class="grow"><div class="t">${esc(b.notiz || b.kategorie)}</div><div class="s">${fromIso(b.datum).toLocaleDateString("de-DE")} · ${esc(b.kategorie)}</div></div><div class="amt">−${fm(+b.betrag)}</div></div>`).join("") + `<div class="row"><div class="grow"><b>Summe ${MONATE[m]}</b></div><div class="amt">${fm(sum(buch, b => +b.betrag || 0))}</div></div>` : `<div class="empty">Keine variablen Ausgaben in diesem Monat.<br><span class="small">Z. B. Einkäufe, Tanken, Essen gehen.</span></div>`}
@@ -900,7 +922,7 @@ function vPlan(){
   if (!ak.length) return `<div class="card"><div class="empty">${S.kredite.length ? "Alle Kredite sind abbezahlt – du bist schuldenfrei! 🎉" : "Trag zuerst deine Kredite ein, dann berechnet die App deinen Weg aus den Schulden."}<br><br>${S.kredite.length ? "" : `<button class="btn" data-new="kredite">+ Kredit hinzufügen</button>`}</div></div>`;
   const extra = +S.extra || 0, base = simuliere(0, S.strategie, false), plan = simuliere(extra, S.strategie, true);
   const t = today(), Z = monatsZahlen(t.getFullYear(), t.getMonth());
-  const frei = sum(S.einnahmen, e => +e.betrag || 0) - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, aktuelleRate);
+  const frei = einnahmenMonatlich() - sum(S.ausgaben, ausgabeMonatlich) - sum(ak, aktuelleRate);
   const sliderMax = Math.max(500, Math.ceil(Math.max(frei, extra) / 50) * 50);
   const gespart = base.endlos ? null : base.zinsen - plan.zinsen, schneller = base.endlos ? null : base.months - plan.months;
   const order = [...plan.ls].sort((a, b) => (a.done ?? 1e9) - (b.done ?? 1e9));
@@ -1012,6 +1034,7 @@ document.addEventListener("click", e => {
   else if (el.dataset.sonder) openQuick("sonder", el.dataset.sonder);
   else if (el.dataset.act === "quick") openQuick();
   else if (el.dataset.act === "backup") downloadBackup();
+  else if (el.dataset.act === "einmalig") openEdit("einnahmen", null, {art: "einmalig"});
   else if (el.dataset.act === "party-close") document.getElementById("party").classList.remove("on");
   else if (el.dataset.go) go(el.dataset.go);
   else if (el.dataset.new) openEdit(el.dataset.new);
