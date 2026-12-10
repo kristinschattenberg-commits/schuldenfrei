@@ -240,7 +240,7 @@ const dateLabel = d => d.toLocaleDateString("de-DE",{day:"numeric",month:"long",
 const monthsLabel = n => { const y = Math.floor(n/12), m = n % 12; return [y ? y + (y===1?" Jahr":" Jahre") : "", m ? m + (m===1?" Monat":" Monate") : ""].filter(Boolean).join(" ") || "0 Monate"; };
 
 /* ---------- Zustand & Speicher ---------- */
-const blank = () => ({version:1, updated:0, einnahmen:[], ausgaben:[], kredite:[], buchungen:[], sondertilgungen:[], erfolge:{}, extra:0, strategie:"lawine", startSaldo:null, startSaldoMonat:null, dispoZins:null, dispoRahmen:null, lastKat:"Lebensmittel"});
+const blank = () => ({version:1, updated:0, einnahmen:[], ausgaben:[], kredite:[], buchungen:[], sondertilgungen:[], erfolge:{}, extra:0, strategie:"lawine", startSaldo:null, startSaldoMonat:null, kontoStandAm:null, dispoZins:null, dispoRahmen:null, lastKat:"Lebensmittel"});
 function migrate(o){
   const b = blank(); o = o && typeof o === "object" ? o : {};
   for (const k in b) if (o[k] === undefined) o[k] = b[k];
@@ -571,6 +571,7 @@ function vUebersicht(){
   const L = erfolgeListe(), erreicht = L.filter(e => e.done).sort((a, b) => String(b.am || "").localeCompare(String(a.am || ""))), offen = L.filter(e => !e.done);
   return `
   ${warn.map(w => `<div class="warnbox">⚠️ ${w}</div>`).join("")}
+  ${gehaltKarte()}
   ${fortschrittHero()}
   <div class="card">
     <h2>Deine Erfolge<span class="sp"></span><button class="add" data-go="plan">${erreicht.length} von ${L.length} →</button></h2>
@@ -610,6 +611,71 @@ function vUebersicht(){
   <div class="card"><h2>Nächste Abbuchungen<span class="sp"></span><button class="add" data-go="kalender">Alle</button></h2>
     ${next.length ? next.map(e => evRow(e, `<div class="small" style="text-align:right">${e.date.getDate()}. ${MONATE[e.date.getMonth()].slice(0,3)}</div>`)).join("") : `<div class="empty">Keine anstehenden Zahlungen.</div>`}
   </div>`;
+}
+
+/* ---------- Bis zum nächsten Gehalt ---------- */
+// Kontostand heute + Eingänge − Abbuchungen bis einen Tag vor dem nächsten Gehalt (größte regelmäßige Einnahme)
+function bisGehalt(){
+  const reg = S.einnahmen.filter(e => !istEinmalig(e) && +e.betrag > 0);
+  if (!reg.length) return null;
+  const haupt = reg.reduce((a, b) => +b.betrag > +a.betrag ? b : a), t = today();
+  let [y, m] = [t.getFullYear(), t.getMonth()], pd = payDate(y, m, haupt.tag);
+  if (pd <= t) { [y, m] = addMonths(y, m, 1); pd = payDate(y, m, haupt.tag); }
+  const evs = []; let [cy, cm] = [t.getFullYear(), t.getMonth()];
+  for (let i = 0; i < 3; i++) { events(cy, cm).forEach(e => { if (e.date > t && e.date < pd) evs.push(e); }); if (cy === y && cm === m) break; [cy, cm] = addMonths(cy, cm, 1); }
+  const start = startSaldoFuer(t.getFullYear(), t.getMonth());
+  const kontoHeute = start == null ? null : r2(start + sum(events(t.getFullYear(), t.getMonth()).filter(e => e.date <= t), e => e.betrag));
+  const ein = sum(evs.filter(e => e.betrag > 0), e => e.betrag), ab = -sum(evs.filter(e => e.betrag < 0), e => e.betrag);
+  const tage = Math.max(1, Math.round((pd - t) / 864e5));
+  const verfuegbar = kontoHeute == null ? null : kontoHeute + ein - ab;
+  return {haupt, pd, evs, kontoHeute, ein, ab, tage, verfuegbar, proTag: verfuegbar > 0 ? verfuegbar / tage : 0};
+}
+function gehaltKarte(){
+  const G = bisGehalt(); if (!G) return "";
+  const datum = `${G.pd.getDate()}. ${MONATE[G.pd.getMonth()]}`, name = esc(G.haupt.name || "Gehalt");
+  if (G.kontoHeute == null) return `<div class="card"><h2>Bis zum nächsten Geld · ${datum}</h2>
+    <p style="margin:0 0 12px">Wie viel kannst du bis <b>${name}</b> am ${datum} noch ausgeben?</p>
+    <p class="small" style="margin:0 0 12px">Trag ein, was heute auf deinem Konto ist. Die App zieht alles ab, was bis dahin noch abgebucht wird, und sagt dir, wie viel pro Tag bleibt.</p>
+    <button class="btn block" data-act="konto">Kontostand heute eintragen</button></div>`;
+  const neg = G.verfuegbar < 0, heuteEingetragen = S.kontoStandAm === iso(today());
+  return `<div class="card">
+    <h2>Bis ${name}<span class="sp"></span><span class="pill">${datum} · noch ${G.tage} ${G.tage === 1 ? "Tag" : "Tage"}</span></h2>
+    <div class="money ${neg ? "neg" : ""}">${fm(G.verfuegbar)}</div>
+    <div class="small">${neg ? `So tief im Minus bist du voraussichtlich kurz vor dem ${datum} – versuch, bis dahin möglichst nichts Zusätzliches auszugeben.${+S.dispoRahmen > 0 ? ` Spielraum im Dispo bis dahin: <b style="color:var(--text)">${fm(Math.max(0, +S.dispoRahmen + G.verfuegbar))}</b>.` : ""}` : `kannst du bis zum ${datum} noch ausgeben – das sind etwa <b style="color:var(--text)">${fm(G.proTag)} pro Tag</b>.`}</div>
+    <div class="kv" style="margin-top:14px">
+      <span>Kontostand heute${heuteEingetragen ? "" : " <span class=\"small\">(berechnet)</span>"} <button class="add" data-act="konto" style="padding:2px 9px;font-size:11.5px;margin-left:4px">ändern</button></span><span class="amt ${G.kontoHeute < 0 ? "neg" : ""}">${fm(G.kontoHeute)}</span>
+      ${G.ein > 0 ? `<span>+ Eingänge bis dahin</span><span class="amt pos">+${fm(G.ein)}</span>` : ""}
+      <span>− Abbuchungen bis dahin</span><span class="amt">−${fm(G.ab)}</span>
+      <span class="tot">Noch verfügbar</span><span class="amt tot ${neg ? "neg" : "pos"}">${fm(G.verfuegbar)}</span>
+    </div>
+    ${G.evs.length ? `<details style="margin-top:10px"><summary class="small tap">Was bis zum ${datum} noch kommt (${G.evs.length})</summary>${G.evs.map(e => evRow(e, `<div class="small" style="text-align:right">${e.date.getDate()}. ${MONATE[e.date.getMonth()].slice(0, 3)}</div>`)).join("")}</details>` : ""}
+    ${!heuteEingetragen ? `<p class="small" style="margin:10px 0 0">Tipp: Gleich den Kontostand ab und zu mit deiner Banking-App ab – dann stimmt die Rechnung genau.</p>` : ""}
+  </div>`;
+}
+// Aktuellen Kontostand eintragen: daraus wird der Stand am Monatsanfang zurückgerechnet (eine Quelle für alle Ansichten)
+function setzeKontoHeute(betrag){
+  const t = today(), y = t.getFullYear(), m = t.getMonth();
+  const bisher = sum(events(y, m).filter(e => e.date <= t), e => e.betrag);
+  S.startSaldo = r2(betrag - bisher); S.startSaldoMonat = ymKey(y, m); S.kontoStandAm = iso(t); save();
+}
+function openKonto(){
+  const G = bisGehalt(), cur = G ? G.kontoHeute : null;
+  let sign = cur != null && cur < 0 ? -1 : 1;
+  openSheet("Kontostand heute", `<p class="small" style="margin-top:0">Schau in deine Banking-App und trag ein, was gerade auf deinem Girokonto steht.</p>
+    <div class="seg sign" style="margin-bottom:8px"><button data-ks="1">＋ Guthaben</button><button data-ks="-1">− im Minus / Dispo</button></div>
+    <div class="saldo" id="ksBox"><span id="ksSign">+</span><input id="ksVal" inputmode="decimal" placeholder="0,00" autocomplete="off" value="${cur == null ? "" : Math.abs(cur).toLocaleString("de-DE", {minimumFractionDigits: 2, maximumFractionDigits: 2})}"><span>€</span></div>
+    <button class="btn block" id="ksSave" style="margin-top:16px">Speichern</button>`);
+  const root = document.getElementById("sheetBody"), box = document.getElementById("ksBox"), val = document.getElementById("ksVal");
+  const upd = () => { root.querySelectorAll("[data-ks]").forEach(b => b.className = +b.dataset.ks === sign ? "on" + (sign < 0 ? " minus" : "") : ""); box.classList.toggle("minus", sign < 0); document.getElementById("ksSign").textContent = sign < 0 ? "−" : "+"; };
+  root.onclick = e => { const b = e.target.closest("[data-ks]"); if (b) { sign = +b.dataset.ks; upd(); } };
+  upd(); setTimeout(() => { try { val.focus(); val.select(); } catch(e) {} }, 300);
+  const speichern = () => {
+    const raw = val.value.trim(), v = parseNum(raw);
+    if (isNaN(v)) { box.style.borderColor = "var(--danger)"; toast("Bitte einen Betrag eingeben"); return; }
+    setzeKontoHeute(r2((/^[-−]/.test(raw) ? -1 : sign) * Math.abs(v))); closeSheet(); render(); toast("Kontostand aktualisiert ✓");
+  };
+  document.getElementById("ksSave").onclick = speichern;
+  val.addEventListener("keydown", e => { if (e.key === "Enter") speichern(); });
 }
 
 /* ---------- Fortschritt & Erfolge ---------- */
@@ -1035,6 +1101,7 @@ document.addEventListener("click", e => {
   else if (el.dataset.act === "quick") openQuick();
   else if (el.dataset.act === "backup") downloadBackup();
   else if (el.dataset.act === "einmalig") openEdit("einnahmen", null, {art: "einmalig"});
+  else if (el.dataset.act === "konto") openKonto();
   else if (el.dataset.act === "party-close") document.getElementById("party").classList.remove("on");
   else if (el.dataset.go) go(el.dataset.go);
   else if (el.dataset.new) openEdit(el.dataset.new);
